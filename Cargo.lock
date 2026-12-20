@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "knx-rs-core"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "libm",
  "quick-xml",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "knx-rs-demo-client"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "knx-rs-core",
  "knx-rs-ip",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "knx-rs-demo-device"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "knx-rs-core",
  "knx-rs-device",
@@ -507,14 +507,14 @@ dependencies = [
 
 [[package]]
 name = "knx-rs-device"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "knx-rs-core",
 ]
 
 [[package]]
 name = "knx-rs-ip"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "knx-rs-core",
  "knx-rs-device",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "knx-rs-prod"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "base64",
  "clap",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "knx-rs-tp"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "knx-rs-core",
 ]
