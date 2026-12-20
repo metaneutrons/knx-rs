@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.14.1](https://github.com/metaneutrons/knx-rs/compare/v0.14.0...v0.14.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **contrib:** enforce the CLA for contributors on every pull request ([#128](https://github.com/metaneutrons/knx-rs/issues/128)) ([51c6c91](https://github.com/metaneutrons/knx-rs/commit/51c6c9127ebd4587b1e341d2474217a326a68d76))
+* **deps:** resolve lockfile security advisories and yanked dependencies ([#134](https://github.com/metaneutrons/knx-rs/issues/134)) ([aea9006](https://github.com/metaneutrons/knx-rs/commit/aea9006d6d5190c72a7de262aa623e80b3ee38bb))
+
 ## [0.14.0](https://github.com/metaneutrons/knx-rs/compare/v0.13.0...v0.14.0) (2026-11-01)
 
 
