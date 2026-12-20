@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/metaneutrons/knx-rs/compare/v0.14.1...v0.15.0) (2026-12-20)
+
+
+### Features
+
+* migrate product signing to RSA 0.10 and raise MSRV to Rust 1.96 ([#141](https://github.com/metaneutrons/knx-rs/issues/141)) ([bc1a941](https://github.com/metaneutrons/knx-rs/commit/bc1a941be40d5dc08acf29c001e852f048cc9879))
+
 ## [0.14.1](https://github.com/metaneutrons/knx-rs/compare/v0.14.0...v0.14.1) (2026-12-20)
 
 
