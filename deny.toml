@@ -7,9 +7,7 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-  { id = "RUSTSEC-2023-0071", reason = "The rsa crate is used only for local .knxprod signing and exposes no timing oracle; remove when rsa publishes a fixed release." },
-]
+ignore = []
 
 [licenses]
 version = 2

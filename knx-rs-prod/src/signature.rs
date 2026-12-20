@@ -30,7 +30,7 @@ use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15::{Signature, SigningKey as RsaSigningKey, VerifyingKey as RsaVerifyingKey};
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::signature::{SignatureEncoding, Signer, Verifier};
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{BoxedUint, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha1::{Digest, Sha1};
 
 use crate::error::KnxprodError;
@@ -89,11 +89,24 @@ impl SigningKey {
     }
 
     /// Sign `msg` with RSASSA-PKCS1-v1_5 over SHA-1 — the scheme ETS uses.
+    ///
+    /// # Panics
+    /// Panics if signing fails. Use [`Self::try_sign_message`] to handle errors.
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn sign_message(&self, msg: &[u8]) -> Vec<u8> {
+        self.try_sign_message(msg).expect("RSA signing failed")
+    }
+
+    /// Sign a message using the system RNG for RSA blinding.
+    ///
+    /// # Errors
+    /// Returns [`KnxprodError::Signing`] if signing fails.
+    pub fn try_sign_message(&self, msg: &[u8]) -> Result<Vec<u8>, KnxprodError> {
         RsaSigningKey::<Sha1>::new(self.inner.clone())
-            .sign(msg)
-            .to_vec()
+            .try_sign(msg)
+            .map(|signature| signature.to_vec())
+            .map_err(|e| KnxprodError::Signing(format!("RSA signing failed: {e}")))
     }
 
     /// The corresponding public key (for [`verify_directory_signature`]).
@@ -113,24 +126,26 @@ pub struct VerifyingKey(RsaPublicKey);
 /// Parse a .NET `<RSAKeyValue>` XML blob into an [`RsaPrivateKey`].
 #[allow(clippy::expect_used, clippy::many_single_char_names)]
 fn dotnet_xml_to_rsa(xml: &str) -> Result<RsaPrivateKey, KnxprodError> {
-    use rsa::BigUint;
-
-    let field = |tag: &str| -> Result<BigUint, KnxprodError> {
+    let field = |tag: &str| -> Result<Vec<u8>, KnxprodError> {
         let re = regex::Regex::new(&format!(r"<{tag}>([^<]+)</{tag}>")).expect("valid regex");
         let cap = re
             .captures(xml)
             .ok_or_else(|| KnxprodError::Signing(format!("RSAKeyValue missing <{tag}>")))?;
-        let bytes = BASE64_STANDARD
+        BASE64_STANDARD
             .decode(cap[1].trim())
-            .map_err(|e| KnxprodError::Signing(format!("bad base64 in <{tag}>: {e}")))?;
-        Ok(BigUint::from_bytes_be(&bytes))
+            .map_err(|e| KnxprodError::Signing(format!("bad base64 in <{tag}>: {e}")))
     };
 
-    let n = field("Modulus")?;
-    let e = field("Exponent")?;
-    let d = field("D")?;
-    let p = field("P")?;
-    let q = field("Q")?;
+    let n = BoxedUint::from_be_slice_vartime(&field("Modulus")?);
+    let e = BoxedUint::from_be_slice_vartime(&field("Exponent")?);
+    // Decode secret components at a width determined by the public modulus.
+    let secret = |tag: &str| -> Result<BoxedUint, KnxprodError> {
+        BoxedUint::from_be_slice(&field(tag)?, n.bits_precision())
+            .map_err(|e| KnxprodError::Signing(format!("invalid RSA component <{tag}>: {e}")))
+    };
+    let d = secret("D")?;
+    let p = secret("P")?;
+    let q = secret("Q")?;
 
     RsaPrivateKey::from_components(n, e, d, vec![p, q])
         .map_err(|e| KnxprodError::Signing(format!("invalid RSA components: {e}")))
@@ -206,7 +221,7 @@ fn collect_entries(
 /// Returns [`KnxprodError`] if the folder cannot be read or the file written.
 pub fn sign_directory(manu_dir: &Path, key: &SigningKey) -> Result<PathBuf, KnxprodError> {
     let msg = canonical_message(manu_dir)?;
-    let sig = key.sign_message(&msg);
+    let sig = key.try_sign_message(&msg)?;
 
     let folder = manu_dir
         .file_name()
@@ -270,15 +285,15 @@ mod tests {
     /// Build a `.NET` `<RSAKeyValue>` XML string from an [`RsaPrivateKey`].
     fn to_dotnet_xml(key: &RsaPrivateKey) -> String {
         use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-        let b64 = |v: &rsa::BigUint| BASE64_STANDARD.encode(v.to_bytes_be());
+        let b64 = |v: &BoxedUint| BASE64_STANDARD.encode(v.to_be_bytes());
         let primes = key.primes();
         format!(
             "<RSAKeyValue><Modulus>{}</Modulus><Exponent>{}</Exponent>\
              <P>{}</P><Q>{}</Q><D>{}</D></RSAKeyValue>",
-            b64(key.n()),
+            b64(key.n().as_ref()),
             b64(key.e()),
-            b64(&primes[0]),
-            b64(&primes[1]),
+            b64(primes[0].as_ref()),
+            b64(primes[1].as_ref()),
             b64(key.d()),
         )
     }
@@ -309,7 +324,7 @@ mod tests {
 
     #[test]
     fn sign_then_verify_roundtrips_and_writes_bom_base64() {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let key = SigningKey {
             inner: RsaPrivateKey::new(&mut rng, 1024).unwrap(),
         };
@@ -333,11 +348,13 @@ mod tests {
         // A pre-existing .signature must not perturb the signed message.
         let ok = verify_directory_signature(&manu, &sig_path, &key.public_key()).unwrap();
         assert!(ok, "signature should verify against its own public key");
+        std::fs::write(manu.join("Catalog.xml"), "<Modified/>").unwrap();
+        assert!(!verify_directory_signature(&manu, &sig_path, &key.public_key()).unwrap());
     }
 
     #[test]
     fn dotnet_xml_key_signs_identically_to_source_key() {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let priv_key = RsaPrivateKey::new(&mut rng, 1024).unwrap();
 
         let xml = to_dotnet_xml(&priv_key);
@@ -350,6 +367,25 @@ mod tests {
             direct.sign_message(msg),
             "key parsed from .NET XML must reproduce the same signature"
         );
+    }
+
+    #[test]
+    fn pem_key_formats_preserve_signatures() {
+        use rsa::pkcs1::EncodeRsaPrivateKey;
+        use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+
+        let private_key = RsaPrivateKey::new(&mut rand::rng(), 1024).unwrap();
+        let pkcs1 = private_key.to_pkcs1_pem(LineEnding::LF).unwrap();
+        let pkcs8 = private_key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let direct = SigningKey { inner: private_key };
+        let msg = b"RSA migration regression test";
+        let expected = direct.try_sign_message(msg).unwrap();
+        assert_eq!(expected.len(), 128);
+        for pem in [pkcs1, pkcs8] {
+            let parsed = SigningKey::from_pem(&pem).unwrap();
+            assert_eq!(parsed.public_key(), direct.public_key());
+            assert_eq!(parsed.try_sign_message(msg).unwrap(), expected);
+        }
     }
 
     /// End-to-end proof against real ETS output: reproduce the `M-0083.signature`
