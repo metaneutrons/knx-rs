@@ -54,6 +54,8 @@ const MAX_CLIENT_QUEUE: usize = 128;
 
 /// A tunnel client connection.
 struct TunnelClient {
+    management: bool,
+    zero_source: bool,
     channel_id: u8,
     ctrl_addr: SocketAddr,
     data_addr: SocketAddr,
@@ -82,6 +84,8 @@ impl TunnelClient {
             ctrl_addr,
             data_addr,
             send_seq: 0,
+            management: false,
+            zero_source: false,
             recv_seq: 0,
             last_heartbeat: now,
             outbox: VecDeque::new(),
@@ -743,11 +747,35 @@ async fn handle_packet(data: &[u8], src: SocketAddr, socket: &UdpSocket, state: 
         ServiceType::DisconnectRequest => {
             handle_disconnect(socket, src, &frame, &mut state.tunnels).await;
         }
+        ServiceType::DeviceConfigurationRequest => {
+            if let Some(ch) = ConnectionHeader::parse(&frame.body)
+                && let Some(t) = state
+                    .tunnels
+                    .iter_mut()
+                    .find(|t| t.management && t.channel_id == ch.channel_id && t.data_addr == src)
+            {
+                let mut ack = KnxIpFrame::tunneling_ack(ch.channel_id, ch.sequence_counter, 0);
+                ack.service_type = ServiceType::DeviceConfigurationAck;
+                if let Some(b) = serialize_frame(&ack) {
+                    let _ = socket.send_to(&b, src).await;
+                }
+                if ch.sequence_counter != t.recv_seq {
+                    return;
+                }
+                t.recv_seq = t.recv_seq.wrapping_add(1);
+                if let Some(reply) =
+                    local_property_reply(&frame.body[usize::from(ConnectionHeader::LEN)..])
+                {
+                    t.enqueue(reply);
+                    pump(socket, t).await;
+                }
+            }
+        }
         ServiceType::TunnelingRequest => {
             handle_tunneling_request(socket, src, &frame, &mut state.tunnels, &mut state.events)
                 .await;
         }
-        ServiceType::TunnelingAck => {
+        ServiceType::TunnelingAck | ServiceType::DeviceConfigurationAck => {
             handle_tunneling_ack(socket, src, &frame, &mut state.tunnels).await;
         }
         ServiceType::SearchRequest => handle_search(socket, src, &frame, state).await,
@@ -895,7 +923,7 @@ async fn handle_connect(
     tunnels: &mut Vec<TunnelClient>,
     next_channel_id: &mut u8,
 ) {
-    if frame.body.len() < 20 {
+    if frame.body.len() < 18 {
         return;
     }
 
@@ -916,21 +944,26 @@ async fn handle_connect(
     let cri_offset = data_offset + usize::from(Hpai::LEN);
     let conn_type = frame.body.get(cri_offset + 1).copied().unwrap_or(0);
 
-    let port = socket.local_addr().map_or(KNX_PORT, |addr| addr.port());
-
-    // Only tunnel connections are supported; reject device-management (and any
-    // other) connection types explicitly rather than mis-handling them as tunnels.
-    if conn_type == DEVICE_MGMT_CONNECTION {
-        tracing::debug!(%ctrl_addr, "rejecting device-management connection");
-        if let Some(resp) = build_connect_response(0, E_CONNECTION_TYPE, 0, port) {
+    let local = socket.local_addr().is_ok_and(|a| a.ip().is_loopback()) && src.ip().is_loopback();
+    let endpoint = if local {
+        control_endpoint(socket, src)
+    } else {
+        Hpai::nat_udp(socket.local_addr().map_or(KNX_PORT, |a| a.port()))
+    };
+    let management = local && frame.body[cri_offset..] == [2, DEVICE_MGMT_CONNECTION];
+    if !management && conn_type != knx_rs_core::knxip::TUNNEL_CONNECTION {
+        if let Some(resp) = build_connect_response(0, E_CONNECTION_TYPE, 0, endpoint) {
             let _ = socket.send_to(&resp, ctrl_addr).await;
         }
         return;
     }
 
+    if !management && frame.body.len() < 20 {
+        return;
+    }
     if tunnels.len() >= MAX_TUNNELS {
         // No more connections available
-        if let Some(resp) = build_connect_response(0, E_NO_MORE_CONNECTIONS, 0, port) {
+        if let Some(resp) = build_connect_response(0, E_NO_MORE_CONNECTIONS, 0, endpoint) {
             let _ = socket.send_to(&resp, ctrl_addr).await;
         }
         return;
@@ -955,19 +988,42 @@ async fn handle_connect(
         *next_channel_id = 1;
     }
 
-    tunnels.push(TunnelClient::new(
+    let mut client = TunnelClient::new(
         channel_id,
         ctrl_addr,
         data_addr,
         tokio::time::Instant::now(),
-    ));
+    );
+    client.management = management;
+    tunnels.push(client);
 
     tracing::info!(channel_id, %ctrl_addr, "tunnel client connected");
 
-    let assigned_ia = TUNNEL_IA_BASE | u16::from(channel_id);
-    if let Some(resp) = build_connect_response(channel_id, E_NO_ERROR, assigned_ia, port) {
+    let assigned_ia = if management {
+        0
+    } else {
+        TUNNEL_IA_BASE | u16::from(channel_id)
+    };
+    if let Some(resp) = build_connect_response(channel_id, E_NO_ERROR, assigned_ia, endpoint) {
         let _ = socket.send_to(&resp, ctrl_addr).await;
     }
+}
+
+/// Read-only IP System B interface properties used by ETS on loopback.
+fn local_property_reply(req: &[u8]) -> Option<Vec<u8>> {
+    let [0xfc, hi, lo, instance, pid, count, index] = *req else {
+        return None;
+    };
+    let mut reply = vec![0xfb, hi, lo, instance, pid, count, index];
+    match (hi, lo, instance, pid, count, index) {
+        (0, 0, 1, 56, 16, 1) => reply.extend(254u16.to_be_bytes()), // max APDU length
+        (0, 0, 1, 83, 16, 1) => reply.extend(0x57b0u16.to_be_bytes()), // device descriptor
+        _ => {
+            reply[5] &= 15;
+            reply.push(0x24);
+        } // no such property
+    }
+    Some(reply)
 }
 
 fn hpai_to_socket_addr(hpai: Hpai, src: SocketAddr) -> SocketAddr {
@@ -998,14 +1054,19 @@ fn build_connect_response(
     channel_id: u8,
     status: u8,
     individual_addr: u16,
-    port: u16,
+    hpai: Hpai,
 ) -> Option<Vec<u8>> {
-    let hpai = Hpai::nat_udp(port);
     let mut body = Vec::with_capacity(12);
     body.push(channel_id);
     body.push(status);
-    body.extend_from_slice(&hpai.to_bytes());
-    body.extend_from_slice(&tunnel_crd(individual_addr));
+    if status == E_NO_ERROR {
+        body.extend_from_slice(&hpai.to_bytes());
+        if individual_addr == 0 {
+            body.extend_from_slice(&[2, 3]);
+        } else {
+            body.extend_from_slice(&tunnel_crd(individual_addr));
+        }
+    }
 
     let frame = KnxIpFrame {
         service_type: ServiceType::ConnectResponse,
@@ -1090,7 +1151,9 @@ async fn handle_tunneling_request(
         return;
     };
 
-    let tunnel = tunnels.iter_mut().find(|t| t.channel_id == ch.channel_id);
+    let tunnel = tunnels
+        .iter_mut()
+        .find(|t| !t.management && t.channel_id == ch.channel_id);
     let Some(tunnel) = tunnel else {
         send_tunneling_ack(
             socket,
@@ -1133,13 +1196,22 @@ async fn handle_tunneling_request(
 
     // Parse CEMI
     let cemi_data = &frame.body[ConnectionHeader::LEN as usize..];
-    if let Ok(cemi) = CemiFrame::parse(cemi_data) {
+    if let Ok(mut cemi) = CemiFrame::parse(cemi_data) {
         // The server owes the client a confirmation for each L_Data.req. It joins the
         // client's queue behind what is already waiting, and goes out as soon as the
         // client has acknowledged what is on the wire.
         if let Some(confirmation) = confirmation_of(&cemi) {
             tunnel.enqueue(confirmation);
             pump(socket, tunnel).await;
+        }
+        if socket.local_addr().is_ok_and(|a| a.ip().is_loopback())
+            && src.ip().is_loopback()
+            && cemi.source_address().raw() == 0
+        {
+            tunnel.zero_source = true;
+            cemi.set_source_address(IndividualAddress::from_raw(
+                TUNNEL_IA_BASE | u16::from(tunnel.channel_id),
+            ));
         }
         events.push(ServerEvent::TunnelFrame(cemi));
     }
@@ -1186,6 +1258,7 @@ async fn send_to_all(
     state: &mut ServerState,
     cemi: &CemiFrame,
 ) {
+    let dest = cemi.destination_address();
     let cemi = as_indication(cemi);
 
     // Send as routing indication to multicast
@@ -1199,7 +1272,20 @@ async fn send_to_all(
     // Queue it for every tunnel client. Each client has its own queue and its own
     // acknowledgement, so one that does not answer holds up only itself.
     for tunnel in &mut state.tunnels {
-        tunnel.enqueue(cemi.to_vec());
+        if tunnel.management {
+            continue;
+        }
+        if tunnel.zero_source
+            && matches!(dest, knx_rs_core::address::DestinationAddress::Individual(a) if a.raw()==(TUNNEL_IA_BASE|u16::from(tunnel.channel_id)))
+        {
+            let Ok(mut f) = CemiFrame::parse(&cemi) else {
+                continue;
+            };
+            f.set_destination_address_raw(0);
+            tunnel.enqueue(f.as_bytes().to_vec());
+        } else {
+            tunnel.enqueue(cemi.to_vec());
+        }
         pump(socket, tunnel).await;
     }
 }
@@ -1257,7 +1343,10 @@ async fn pump(socket: &UdpSocket, tunnel: &mut TunnelClient) {
             tunnel.overflow_reported = false;
             return;
         };
-        let request = KnxIpFrame::tunneling_request(tunnel.channel_id, sequence, &cemi);
+        let mut request = KnxIpFrame::tunneling_request(tunnel.channel_id, sequence, &cemi);
+        if tunnel.management {
+            request.service_type = ServiceType::DeviceConfigurationRequest;
+        }
         if let Some(datagram) = serialize_frame(&request) {
             break datagram;
         }
@@ -1308,10 +1397,11 @@ async fn handle_tunneling_ack(
     let Some(header) = ConnectionHeader::parse(&frame.body) else {
         return;
     };
-    let Some(tunnel) = tunnels
-        .iter_mut()
-        .find(|t| t.channel_id == header.channel_id && t.data_addr == src)
-    else {
+    let Some(tunnel) = tunnels.iter_mut().find(|t| {
+        t.channel_id == header.channel_id
+            && t.data_addr == src
+            && t.management == (frame.service_type == ServiceType::DeviceConfigurationAck)
+    }) else {
         return;
     };
     if tunnel
@@ -1465,6 +1555,23 @@ mod tests {
             raw[2],
             "no other control bit changed"
         );
+    }
+
+    #[test]
+    fn ets_interface_reads_are_correlated_and_read_only() {
+        for (pid, bytes) in [
+            (56, &[0, 254][..]),
+            (83, &[0x57, 0xb0][..]),
+            (99, &[0x24][..]),
+        ] {
+            let reply = local_property_reply(&[0xfc, 0, 0, 1, pid, 16, 1]).unwrap();
+            assert_eq!(
+                reply[..7],
+                [0xfb, 0, 0, 1, pid, if pid == 99 { 0 } else { 16 }, 1]
+            );
+            assert_eq!(&reply[7..], bytes);
+        }
+        assert!(local_property_reply(&[0xf6, 0, 0, 1, 56, 16, 1]).is_none());
     }
 
     #[test]

@@ -123,9 +123,11 @@ impl Master {
 fn apdu_of(frames: &[Vec<u8>], t: ApduType) -> Option<Vec<u8>> {
     let apci = t as u16;
     frames.iter().find_map(|tpdu| {
-        let numbered = tpdu.len() >= 2 && tpdu[0] & 0xC0 == 0x40;
+        if tpdu.len() < 2 || tpdu[0] & 0xC0 != 0x40 {
+            return None;
+        }
         let matches = u16::from_be_bytes([tpdu[0] & 0x03, tpdu[1]]) & 0x3FF;
-        (numbered && (matches == apci || matches & 0x3C0 == apci & 0x3C0 && apci < 0x2C0))
+        (matches == apci || matches & 0x3C0 == apci & 0x3C0 && apci < 0x2C0)
             .then(|| tpdu[1..].to_vec())
     })
 }

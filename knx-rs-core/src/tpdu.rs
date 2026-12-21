@@ -138,8 +138,8 @@ pub fn encode_control(tpdu_type: TpduType, seq_no: u8) -> Vec<u8> {
     let tpci = match tpdu_type {
         TpduType::Connect => 0x80,    // control=1, numbered=0, bit0=0
         TpduType::Disconnect => 0x81, // control=1, numbered=0, bit0=1
-        TpduType::Ack => 0xC0 | ((seq_no & 0x0F) << 2), // control=1, numbered=1, bit0=0
-        TpduType::Nack => 0xC0 | ((seq_no & 0x0F) << 2) | 0x01, // control=1, numbered=1, bit0=1
+        TpduType::Ack => 0xC2 | ((seq_no & 0x0F) << 2),
+        TpduType::Nack => 0xC3 | ((seq_no & 0x0F) << 2),
         _ => return Vec::new(),
     };
     vec![tpci]
@@ -218,8 +218,8 @@ mod tests {
 
     #[test]
     fn parse_ack() {
-        // Control + numbered + bit0=0: 0xC0 | (seq=3 << 2) = 0xCC, then | 0x02 for ack pattern
-        // Actually C++ sets 0xC2 base for ack: control(0x80) | numbered(0x40) | 0x02
+        assert_eq!(super::encode_control(TpduType::Ack, 0), [0xC2]);
+        assert_eq!(super::encode_control(TpduType::Nack, 3), [0xCF]);
         let payload = &[0xC2]; // ack, seq=0
         let tpdu = Tpdu::parse(payload, 0, AddressType::Individual, 0x1101).unwrap();
         assert_eq!(tpdu.tpdu_type(), TpduType::Ack);
