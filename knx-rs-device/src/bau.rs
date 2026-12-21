@@ -28,7 +28,7 @@ use crate::table_object::{MAX_MEMORY_SIZE, TableObject};
 use crate::transport_layer::TransportLayer;
 
 /// Mask version for IP devices (System B).
-pub const MASK_VERSION_IP: u16 = 0x57B0;
+pub const MASK_VERSION_IP: u16 = knx_rs_core::knxip::DeviceProfile::IP.mask;
 
 // ── Standard interface object indices (KNX spec) ─────────────
 //
@@ -373,7 +373,7 @@ impl Bau {
     /// Look up the `TableObject` for a given interface object index.
     ///
     /// Returns `None` for object index 0 (device object) which has no table.
-    const fn table_object(&self, object_index: u8) -> Option<&TableObject> {
+    pub const fn table_object(&self, object_index: u8) -> Option<&TableObject> {
         match object_index {
             OBJ_ADDR_TABLE => Some(&self.addr_table_object),
             OBJ_ASSOC_TABLE => Some(&self.assoc_table_object),
@@ -1734,7 +1734,14 @@ impl Bau {
     }
 
     fn queue_device_descriptor_response(&mut self, destination: IndividualAddress) {
-        let payload = application_layer::encode_device_descriptor_response(MASK_VERSION_IP);
+        let mut bytes = Vec::new();
+        self.device()
+            .read_property(PropertyId::DeviceDescriptor, 1, 1, &mut bytes);
+        let mask = bytes
+            .as_slice()
+            .try_into()
+            .map_or(MASK_VERSION_IP, u16::from_be_bytes);
+        let payload = application_layer::encode_device_descriptor_response(mask);
         self.queue_individual_frame(destination, Priority::System, &payload);
     }
 
@@ -2519,6 +2526,22 @@ mod tests {
         let payload = resp.payload();
         // PropertyDescriptionResponse APDU: [apci_hi, apci_lo, obj_idx, pid, pidx, ...]
         assert_ne!(payload[3], 0, "property_id=0 means error");
+    }
+
+    #[test]
+    fn tp_descriptor_matches_pid_83() {
+        let profile = knx_rs_core::knxip::DeviceProfile::TP;
+        let device = device_object::new_device_object_with_profile([0; 6], [0; 6], profile);
+        let mut bau = Bau::new(device, 1, 1);
+        let mut pid = Vec::new();
+        assert_eq!(
+            bau.device()
+                .read_property(PropertyId::DeviceDescriptor, 1, 1, &mut pid),
+            1
+        );
+        assert_eq!(pid, [7, 0xb0]);
+        bau.queue_device_descriptor_response(SRC_1102);
+        assert!(bau.next_outgoing_frame().unwrap().payload().ends_with(&pid));
     }
 
     #[test]

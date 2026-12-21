@@ -13,6 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use knx_rs_core::address::IndividualAddress;
 use knx_rs_core::cemi::CemiFrame;
+use knx_rs_core::knxip::DeviceProfile;
 use knx_rs_core::knxip::dib::{
     DeviceInformation, KnxMedium, ServiceFamily, supported_service_families_dib,
 };
@@ -52,10 +53,16 @@ const MAX_EVENT_BACKLOG: usize = 1024;
 /// the excess.
 const MAX_CLIENT_QUEUE: usize = 128;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Tunnel,
+    Commissioning { zero_source: bool },
+    Management,
+}
+
 /// A tunnel client connection.
 struct TunnelClient {
-    management: bool,
-    zero_source: bool,
+    kind: Channel,
     channel_id: u8,
     ctrl_addr: SocketAddr,
     data_addr: SocketAddr,
@@ -84,8 +91,7 @@ impl TunnelClient {
             ctrl_addr,
             data_addr,
             send_seq: 0,
-            management: false,
-            zero_source: false,
+            kind: Channel::Tunnel,
             recv_seq: 0,
             last_heartbeat: now,
             outbox: VecDeque::new(),
@@ -327,6 +333,7 @@ impl EventQueue {
 
 /// What the server task keeps between datagrams.
 struct ServerState {
+    profile: Option<DeviceProfile>,
     tunnels: Vec<TunnelClient>,
     next_channel_id: u8,
     events: EventQueue,
@@ -480,6 +487,7 @@ impl DeviceServer {
             multicast_target,
             bound_addr,
             description,
+            None,
         ))
     }
 
@@ -520,7 +528,32 @@ impl DeviceServer {
 
         tracing::info!(%local_addr, "KNXnet/IP device server started");
 
-        Ok(Self::spawn(socket, None, local_addr, description))
+        Ok(Self::spawn(socket, None, local_addr, description, None))
+    }
+
+    /// Start a loopback-only commissioning interface with read-only PIDs 56 and 83.
+    ///
+    /// # Errors
+    /// Returns an error for a non-loopback address or a failed socket bind.
+    pub async fn start_commissioning(
+        bind_addr: SocketAddr,
+        description: DeviceDescription,
+        profile: DeviceProfile,
+    ) -> Result<Self, KnxIpError> {
+        if !bind_addr.ip().is_loopback() {
+            return Err(KnxIpError::InvalidConfig(
+                "commissioning requires loopback".into(),
+            ));
+        }
+        let socket = UdpSocket::bind(bind_addr).await?;
+        let local = socket.local_addr()?;
+        Ok(Self::spawn(
+            socket,
+            None,
+            local,
+            Some(description),
+            Some(profile),
+        ))
     }
 
     /// Replace what the server answers to search and description requests, for
@@ -536,6 +569,7 @@ impl DeviceServer {
         multicast_target: Option<SocketAddr>,
         local_addr: SocketAddr,
         description: Option<DeviceDescription>,
+        profile: Option<DeviceProfile>,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(64);
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
@@ -549,6 +583,7 @@ impl DeviceServer {
             cmd_rx,
             stop_rx,
             description_rx,
+            profile,
         ));
 
         Self {
@@ -648,8 +683,10 @@ async fn server_task(
     mut cmd_rx: mpsc::Receiver<ServerCmd>,
     stop: watch::Receiver<bool>,
     description: watch::Receiver<Option<DeviceDescription>>,
+    profile: Option<DeviceProfile>,
 ) {
     let mut state = ServerState {
+        profile,
         tunnels: Vec::new(),
         next_channel_id: 1,
         events: EventQueue::new(event_tx),
@@ -738,6 +775,7 @@ async fn handle_packet(data: &[u8], src: SocketAddr, socket: &UdpSocket, state: 
                 &frame,
                 &mut state.tunnels,
                 &mut state.next_channel_id,
+                state.profile.is_some(),
             )
             .await;
         }
@@ -748,11 +786,13 @@ async fn handle_packet(data: &[u8], src: SocketAddr, socket: &UdpSocket, state: 
             handle_disconnect(socket, src, &frame, &mut state.tunnels).await;
         }
         ServiceType::DeviceConfigurationRequest => {
-            if let Some(ch) = ConnectionHeader::parse(&frame.body)
-                && let Some(t) = state
-                    .tunnels
-                    .iter_mut()
-                    .find(|t| t.management && t.channel_id == ch.channel_id && t.data_addr == src)
+            if let Some(profile) = state.profile
+                && let Some(ch) = ConnectionHeader::parse(&frame.body)
+                && let Some(t) = state.tunnels.iter_mut().find(|t| {
+                    t.kind == Channel::Management
+                        && t.channel_id == ch.channel_id
+                        && t.data_addr == src
+                })
             {
                 let mut ack = KnxIpFrame::tunneling_ack(ch.channel_id, ch.sequence_counter, 0);
                 ack.service_type = ServiceType::DeviceConfigurationAck;
@@ -764,7 +804,7 @@ async fn handle_packet(data: &[u8], src: SocketAddr, socket: &UdpSocket, state: 
                 }
                 t.recv_seq = t.recv_seq.wrapping_add(1);
                 if let Some(reply) =
-                    local_property_reply(&frame.body[usize::from(ConnectionHeader::LEN)..])
+                    local_property_reply(profile, &frame.body[usize::from(ConnectionHeader::LEN)..])
                 {
                     t.enqueue(reply);
                     pump(socket, t).await;
@@ -922,6 +962,7 @@ async fn handle_connect(
     frame: &KnxIpFrame,
     tunnels: &mut Vec<TunnelClient>,
     next_channel_id: &mut u8,
+    commissioning: bool,
 ) {
     if frame.body.len() < 18 {
         return;
@@ -944,7 +985,14 @@ async fn handle_connect(
     let cri_offset = data_offset + usize::from(Hpai::LEN);
     let conn_type = frame.body.get(cri_offset + 1).copied().unwrap_or(0);
 
-    let local = socket.local_addr().is_ok_and(|a| a.ip().is_loopback()) && src.ip().is_loopback();
+    if commissioning
+        && (!src.ip().is_loopback()
+            || !data_addr.ip().is_loopback()
+            || !ctrl_addr.ip().is_loopback())
+    {
+        return;
+    }
+    let local = commissioning;
     let endpoint = if local {
         control_endpoint(socket, src)
     } else {
@@ -994,7 +1042,13 @@ async fn handle_connect(
         data_addr,
         tokio::time::Instant::now(),
     );
-    client.management = management;
+    client.kind = if management {
+        Channel::Management
+    } else if commissioning {
+        Channel::Commissioning { zero_source: false }
+    } else {
+        Channel::Tunnel
+    };
     tunnels.push(client);
 
     tracing::info!(channel_id, %ctrl_addr, "tunnel client connected");
@@ -1010,14 +1064,14 @@ async fn handle_connect(
 }
 
 /// Read-only IP System B interface properties used by ETS on loopback.
-fn local_property_reply(req: &[u8]) -> Option<Vec<u8>> {
+fn local_property_reply(profile: DeviceProfile, req: &[u8]) -> Option<Vec<u8>> {
     let [0xfc, hi, lo, instance, pid, count, index] = *req else {
         return None;
     };
     let mut reply = vec![0xfb, hi, lo, instance, pid, count, index];
     match (hi, lo, instance, pid, count, index) {
-        (0, 0, 1, 56, 16, 1) => reply.extend(254u16.to_be_bytes()), // max APDU length
-        (0, 0, 1, 83, 16, 1) => reply.extend(0x57b0u16.to_be_bytes()), // device descriptor
+        (0, 0, 1, 56, 16, 1) => reply.extend(profile.max_apdu.to_be_bytes()), // max APDU length
+        (0, 0, 1, 83, 16, 1) => reply.extend(profile.mask.to_be_bytes()),     // device descriptor
         _ => {
             reply[5] &= 15;
             reply.push(0x24);
@@ -1153,7 +1207,7 @@ async fn handle_tunneling_request(
 
     let tunnel = tunnels
         .iter_mut()
-        .find(|t| !t.management && t.channel_id == ch.channel_id);
+        .find(|t| t.kind != Channel::Management && t.channel_id == ch.channel_id);
     let Some(tunnel) = tunnel else {
         send_tunneling_ack(
             socket,
@@ -1204,11 +1258,10 @@ async fn handle_tunneling_request(
             tunnel.enqueue(confirmation);
             pump(socket, tunnel).await;
         }
-        if socket.local_addr().is_ok_and(|a| a.ip().is_loopback())
-            && src.ip().is_loopback()
+        if let Channel::Commissioning { zero_source } = &mut tunnel.kind
             && cemi.source_address().raw() == 0
         {
-            tunnel.zero_source = true;
+            *zero_source = true;
             cemi.set_source_address(IndividualAddress::from_raw(
                 TUNNEL_IA_BASE | u16::from(tunnel.channel_id),
             ));
@@ -1272,10 +1325,10 @@ async fn send_to_all(
     // Queue it for every tunnel client. Each client has its own queue and its own
     // acknowledgement, so one that does not answer holds up only itself.
     for tunnel in &mut state.tunnels {
-        if tunnel.management {
+        if tunnel.kind == Channel::Management {
             continue;
         }
-        if tunnel.zero_source
+        if matches!(tunnel.kind, Channel::Commissioning { zero_source: true })
             && matches!(dest, knx_rs_core::address::DestinationAddress::Individual(a) if a.raw()==(TUNNEL_IA_BASE|u16::from(tunnel.channel_id)))
         {
             let Ok(mut f) = CemiFrame::parse(&cemi) else {
@@ -1320,7 +1373,7 @@ async fn send_to_tunnel_client(
     if let Some(tunnel) = state
         .tunnels
         .iter_mut()
-        .find(|t| t.channel_id == channel_id)
+        .find(|t| t.kind != Channel::Management && t.channel_id == channel_id)
     {
         tunnel.enqueue(as_indication(cemi).into_owned());
         pump(socket, tunnel).await;
@@ -1344,7 +1397,7 @@ async fn pump(socket: &UdpSocket, tunnel: &mut TunnelClient) {
             return;
         };
         let mut request = KnxIpFrame::tunneling_request(tunnel.channel_id, sequence, &cemi);
-        if tunnel.management {
+        if tunnel.kind == Channel::Management {
             request.service_type = ServiceType::DeviceConfigurationRequest;
         }
         if let Some(datagram) = serialize_frame(&request) {
@@ -1400,7 +1453,8 @@ async fn handle_tunneling_ack(
     let Some(tunnel) = tunnels.iter_mut().find(|t| {
         t.channel_id == header.channel_id
             && t.data_addr == src
-            && t.management == (frame.service_type == ServiceType::DeviceConfigurationAck)
+            && (t.kind == Channel::Management)
+                == (frame.service_type == ServiceType::DeviceConfigurationAck)
     }) else {
         return;
     };
@@ -1564,14 +1618,33 @@ mod tests {
             (83, &[0x57, 0xb0][..]),
             (99, &[0x24][..]),
         ] {
-            let reply = local_property_reply(&[0xfc, 0, 0, 1, pid, 16, 1]).unwrap();
+            let reply =
+                local_property_reply(DeviceProfile::IP, &[0xfc, 0, 0, 1, pid, 16, 1]).unwrap();
             assert_eq!(
                 reply[..7],
                 [0xfb, 0, 0, 1, pid, if pid == 99 { 0 } else { 16 }, 1]
             );
             assert_eq!(&reply[7..], bytes);
         }
-        assert!(local_property_reply(&[0xf6, 0, 0, 1, 56, 16, 1]).is_none());
+        assert!(local_property_reply(DeviceProfile::IP, &[0xf6, 0, 0, 1, 56, 16, 1]).is_none());
+        assert!(
+            local_property_reply(DeviceProfile::TP, &[0xfc, 0, 0, 1, 83, 16, 1])
+                .unwrap()
+                .ends_with(&[7, 0xb0])
+        );
+    }
+
+    #[tokio::test]
+    async fn commissioning_rejects_non_loopback() {
+        assert!(
+            DeviceServer::start_commissioning(
+                "0.0.0.0:0".parse().unwrap(),
+                described(false),
+                DeviceProfile::IP
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[test]
