@@ -14,15 +14,24 @@ const DEVICE_VERSION: [u8; 2] = [0x00, 0x03];
 const FIRMWARE_REVISION: u8 = 0x01;
 /// Default routing hop count (6 hops, encoded in upper nibble per KNX 3/3/7).
 const DEFAULT_ROUTING_COUNT: u8 = 6 << 4;
-const MAX_APDU_LENGTH: [u8; 2] = [0x00, 0xFE];
+use knx_rs_core::knxip::DeviceProfile;
 const DEFAULT_SUBNET_ADDR: u8 = 0xFF;
 const DEFAULT_DEVICE_ADDR: u8 = 0xFF;
 
 /// Create a new device object with standard KNX properties.
 pub fn new_device_object(serial_number: [u8; 6], hardware_type: [u8; 6]) -> InterfaceObject {
+    new_device_object_with_profile(serial_number, hardware_type, DeviceProfile::IP)
+}
+
+/// Construct the root object with explicit descriptor and APDU properties.
+pub fn new_device_object_with_profile(
+    serial_number: [u8; 6],
+    hardware_type: [u8; 6],
+    profile: DeviceProfile,
+) -> InterfaceObject {
     let mut obj = InterfaceObject::new(ObjectType::Device);
     add_identity_properties(&mut obj, serial_number);
-    add_config_properties(&mut obj, hardware_type);
+    add_config_properties(&mut obj, hardware_type, profile);
     obj
 }
 
@@ -83,7 +92,7 @@ fn add_identity_properties(obj: &mut InterfaceObject, serial: [u8; 6]) {
     );
 }
 
-fn add_config_properties(obj: &mut InterfaceObject, hw_type: [u8; 6]) {
+fn add_config_properties(obj: &mut InterfaceObject, hw_type: [u8; 6], profile: DeviceProfile) {
     obj.add_property(
         DataProperty::read_write(
             PropertyId::RoutingCount,
@@ -104,10 +113,15 @@ fn add_config_properties(obj: &mut InterfaceObject, hw_type: [u8; 6]) {
         DataProperty::read_only(
             PropertyId::MaxApduLength,
             PropertyDataType::UnsignedInt,
-            &MAX_APDU_LENGTH,
+            &profile.max_apdu.to_be_bytes(),
         )
         .into(),
     );
+    add_address_properties(obj);
+    add_hardware_properties(obj, hw_type, profile.mask);
+}
+
+fn add_address_properties(obj: &mut InterfaceObject) {
     obj.add_property(
         DataProperty::read_write(
             PropertyId::SubnetAddr,
@@ -124,6 +138,8 @@ fn add_config_properties(obj: &mut InterfaceObject, hw_type: [u8; 6]) {
         )
         .into(),
     );
+}
+fn add_hardware_properties(obj: &mut InterfaceObject, hw_type: [u8; 6], mask: u16) {
     obj.add_property(
         DataProperty::new(
             PropertyId::HardwareType,
@@ -140,7 +156,7 @@ fn add_config_properties(obj: &mut InterfaceObject, hw_type: [u8; 6]) {
         DataProperty::read_only(
             PropertyId::DeviceDescriptor,
             PropertyDataType::UnsignedInt,
-            &crate::bau::MASK_VERSION_IP.to_be_bytes(),
+            &mask.to_be_bytes(),
         )
         .into(),
     );

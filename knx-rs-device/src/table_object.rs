@@ -68,6 +68,8 @@ pub struct TableObject {
     data_offset: u32,
     /// Size of the allocated table data in bytes.
     data_size: u32,
+    // Keep an unloaded segment reserved for a same-size ETS parameter update.
+    previous: Option<(u32, u32)>,
 }
 
 impl TableObject {
@@ -78,6 +80,7 @@ impl TableObject {
             error: LoadError::NoFault,
             data_offset: 0,
             data_size: 0,
+            previous: None,
         }
     }
 
@@ -94,11 +97,15 @@ impl TableObject {
             error: LoadError::NoFault,
             data_offset: 0,
             data_size: 0,
+            previous: None,
         }
     }
 
     /// Reset data offset and size to zero.
     const fn reset_data(&mut self) {
+        if self.data_size != 0 {
+            self.previous = Some((self.data_offset, self.data_size));
+        }
         self.data_offset = 0;
         self.data_size = 0;
     }
@@ -260,7 +267,20 @@ impl TableObject {
             return None;
         }
         let size = u32::from_be_bytes([data[2], data[3], data[4], data[5]]);
-        if size as usize > MAX_MEMORY_SIZE {
+        let memory_area_len = self
+            .previous
+            .take()
+            .filter(|(start, len)| {
+                *len == size
+                    && start
+                        .checked_add(size)
+                        .is_some_and(|end| end as usize <= memory_area_len)
+            })
+            .map_or(memory_area_len, |(start, _)| start as usize);
+        if memory_area_len
+            .checked_add(size as usize)
+            .is_none_or(|end| end > MAX_MEMORY_SIZE)
+        {
             self.state = LoadState::Error;
             self.error = LoadError::MaxTableLengthExceeded;
             return None;
@@ -331,6 +351,7 @@ impl TableObject {
     ///
     /// Returns the number of bytes consumed, or 0 on error.
     pub fn restore(&mut self, data: &[u8]) -> usize {
+        self.previous = None;
         if data.len() < Self::SAVE_SIZE {
             return 0;
         }

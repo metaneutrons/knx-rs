@@ -16,7 +16,7 @@
 //! | `Text` | 16, 24, 28 |
 //! | `Bytes` | every other multi-field group (10, 11, 15, 19, 200 to 224, 225 to 257, 265 to 284) |
 //!
-//! All main groups of KNX Standard `03_07_02` v02.02.01 are supported, and 275, 285 and 288 from
+//! All main groups of KNX Standard `03_07_02` v02.02.01 are supported, and 275, 285, 287 and 288 from
 //! the ETS master data. A multi-field group is
 //! carried as the exact octets of its format, in transmission order, so that no field and no
 //! reserved bit is lost; see the `Bytes` variant.
@@ -112,7 +112,7 @@ impl Dpt {
                 DptWireSize::Bytes(6)
             }
             271 | 272 => DptWireSize::Bytes(7),
-            19 | 29 | 213 | 230 | 243 | 255 | 273 | 275 | 288 => DptWireSize::Bytes(8),
+            19 | 29 | 213 | 230 | 243 | 255 | 273 | 275 | 287 | 288 => DptWireSize::Bytes(8),
             265 | 268 => DptWireSize::Bytes(9),
             247 | 257 | 266 => DptWireSize::Bytes(12),
             16 | 269 => DptWireSize::Bytes(14),
@@ -520,7 +520,7 @@ mod tests {
         236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253,
         254, 255, 256, 257, 265, 266, 267, 268, 269, 270, 271, 272, 273, 274, 276, 277, 278, 279,
         280, 281, 282, 283, 284, // Not in v02.02.01, but in the ETS 6.3 master data.
-        275, 285, 288,
+        275, 285, 287, 288,
     ];
 
     /// A value of the shape the codec of `dpt` uses, with every field zero (valid for all).

@@ -108,11 +108,20 @@ impl CemiFrame {
         }
 
         let npdu_octet_count = data[ctrl_offset + NPDU_LEN_OFFSET] as usize;
-        // TPDU is always at least 2 bytes (TPCI + APCI), even when npdu_octet_count is 0
-        let payload_len = (npdu_octet_count + 1).max(2);
+        // Transport control has only a TPCI, without an APCI.
+        let control = data
+            .get(ctrl_offset + TPDU_OFFSET)
+            .is_some_and(|b| b & 0x80 != 0);
+        let payload_len = if control {
+            npdu_octet_count + 1
+        } else {
+            (npdu_octet_count + 1).max(2)
+        };
         let expected_len = ctrl_offset + TPDU_OFFSET + payload_len;
 
-        if data.len() != expected_len {
+        // Older encoders padded control telegrams with one zero octet.
+        let padded = control && npdu_octet_count == 0 && data.get(expected_len..) == Some(&[0][..]);
+        if data.len() != expected_len && !padded {
             return Err(CemiError::LengthMismatch);
         }
 
@@ -146,7 +155,11 @@ impl CemiFrame {
         } else {
             payload.len() - 1
         };
-        let encoded_payload_len = payload.len().max(2);
+        let encoded_payload_len = if matches!(payload, [b] if b & 0x80 != 0) {
+            1
+        } else {
+            payload.len().max(2)
+        };
         let total_len = MIN_FRAME_SIZE + encoded_payload_len;
         let mut data = alloc::vec![0u8; total_len];
 

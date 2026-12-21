@@ -28,7 +28,7 @@ use crate::table_object::{MAX_MEMORY_SIZE, TableObject};
 use crate::transport_layer::TransportLayer;
 
 /// Mask version for IP devices (System B).
-pub const MASK_VERSION_IP: u16 = 0x57B0;
+pub const MASK_VERSION_IP: u16 = knx_rs_core::knxip::DeviceProfile::IP.mask;
 
 // ── Standard interface object indices (KNX spec) ─────────────
 //
@@ -373,7 +373,7 @@ impl Bau {
     /// Look up the `TableObject` for a given interface object index.
     ///
     /// Returns `None` for object index 0 (device object) which has no table.
-    const fn table_object(&self, object_index: u8) -> Option<&TableObject> {
+    pub const fn table_object(&self, object_index: u8) -> Option<&TableObject> {
         match object_index {
             OBJ_ADDR_TABLE => Some(&self.addr_table_object),
             OBJ_ASSOC_TABLE => Some(&self.assoc_table_object),
@@ -1215,6 +1215,12 @@ impl Bau {
             let mem_len = self.memory_area.len();
             if let Some(to) = self.table_object_mut(object_index) {
                 let (loaded, fill) = to.handle_load_event(data, mem_len);
+                // Reserve even without prefill: ETS may allocate several segments
+                // before the first memory write.
+                let end = to.data_offset() as usize + to.data_size() as usize;
+                if end > mem_len && end <= MAX_MEMORY_SIZE {
+                    self.memory_area.resize(end, 0);
+                }
                 self.apply_fill(fill);
                 if loaded {
                     self.reload_runtime_table(object_index);
@@ -1347,8 +1353,27 @@ impl Bau {
         property_id: u8,
         property_index: u8,
     ) {
+        // System B: TSAP and ASAP are both 16-bit. The table itself is memory-backed.
+        if object_index == OBJ_ASSOC_TABLE && property_id == PropertyId::Table as u8 {
+            let payload = application_layer::encode_property_description_response(
+                object_index,
+                property_id,
+                property_index,
+                false,
+                PropertyDataType::Generic04 as u8,
+                0xfff,
+                0,
+            );
+            self.queue_individual_frame(source, Priority::System, &payload);
+            return;
+        }
         let Some(obj) = self.objects.get(object_index as usize) else {
-            self.queue_property_description_error(source, object_index);
+            self.queue_property_description_error(
+                source,
+                object_index,
+                property_id,
+                property_index,
+            );
             return;
         };
 
@@ -1364,7 +1389,12 @@ impl Bau {
             );
             self.queue_individual_frame(source, Priority::System, &payload);
         } else {
-            self.queue_property_description_error(source, object_index);
+            self.queue_property_description_error(
+                source,
+                object_index,
+                property_id,
+                property_index,
+            );
         }
     }
 
@@ -1704,7 +1734,14 @@ impl Bau {
     }
 
     fn queue_device_descriptor_response(&mut self, destination: IndividualAddress) {
-        let payload = application_layer::encode_device_descriptor_response(MASK_VERSION_IP);
+        let mut bytes = Vec::new();
+        self.device()
+            .read_property(PropertyId::DeviceDescriptor, 1, 1, &mut bytes);
+        let mask = bytes
+            .as_slice()
+            .try_into()
+            .map_or(MASK_VERSION_IP, u16::from_be_bytes);
+        let payload = application_layer::encode_device_descriptor_response(mask);
         self.queue_individual_frame(destination, Priority::System, &payload);
     }
 
@@ -1738,12 +1775,18 @@ impl Bau {
         self.queue_individual_frame(destination, Priority::System, &payload);
     }
 
-    /// Send a property description error response (`property_id=0` signals error).
-    fn queue_property_description_error(&mut self, source: IndividualAddress, object_index: u8) {
+    /// Echo the selector for correlation; zero max elements signals absence.
+    fn queue_property_description_error(
+        &mut self,
+        source: IndividualAddress,
+        object_index: u8,
+        pid: u8,
+        index: u8,
+    ) {
         let payload = application_layer::encode_property_description_response(
             object_index,
-            0,
-            0,
+            pid,
+            index,
             false,
             0,
             0,
@@ -2392,10 +2435,7 @@ mod tests {
             answers.push(f.payload().to_vec());
         }
         // The transport layer acknowledges the request (T_ACK, sequence 0) ...
-        assert!(
-            answers.contains(&vec![0xC0, 0x00]),
-            "T_ACK in {answers:02x?}"
-        );
+        assert!(answers.contains(&vec![0xC2]), "T_ACK in {answers:02x?}");
         // ... and the descriptor goes out as numbered data, sequence 0.
         let numbered = |p: &&Vec<u8>| p[0] & 0xC0 == 0x40;
         let data: Vec<_> = answers.iter().filter(numbered).collect();
@@ -2489,15 +2529,53 @@ mod tests {
     }
 
     #[test]
+    fn tp_descriptor_matches_pid_83() {
+        let profile = knx_rs_core::knxip::DeviceProfile::TP;
+        let device = device_object::new_device_object_with_profile([0; 6], [0; 6], profile);
+        let mut bau = Bau::new(device, 1, 1);
+        let mut pid = Vec::new();
+        assert_eq!(
+            bau.device()
+                .read_property(PropertyId::DeviceDescriptor, 1, 1, &mut pid),
+            1
+        );
+        assert_eq!(pid, [7, 0xb0]);
+        bau.queue_device_descriptor_response(SRC_1102);
+        assert!(bau.next_outgoing_frame().unwrap().payload().ends_with(&pid));
+    }
+
+    #[test]
+    fn ets_reserves_unfilled_tables_before_writes_and_reuses_ap1() {
+        let mut bau = test_bau();
+        let mut allocate = |object, size| {
+            for event in [&[4][..], &[1], &[3, 11, 0, 0, 0, size, 0, 0], &[2]] {
+                bau.handle_property_write(
+                    SRC_1102,
+                    object,
+                    PropertyId::LoadStateControl as u8,
+                    1,
+                    1,
+                    event,
+                );
+            }
+            bau.table_object(object).unwrap().table_reference()
+        };
+        assert_eq!(allocate(OBJ_APP_PROGRAM, 16), 0);
+        assert_eq!(allocate(OBJ_ADDR_TABLE, 6), 16);
+        assert_eq!(allocate(OBJ_ASSOC_TABLE, 10), 22);
+        assert_eq!(allocate(OBJ_APP_PROGRAM, 16), 0);
+        assert_eq!(bau.memory_area().len(), 32);
+    }
+
+    #[test]
     fn handle_property_description_read_unknown_object() {
         let mut bau = test_bau();
         // Object index 99 doesn't exist
         bau.handle_property_description_read(SRC_1102, 99, 1, 0);
         let resp = bau.next_outgoing_frame().expect("expected error response");
         assert_eq!(resp.destination_address_raw(), 0x1102);
-        // Error response has property_id=0
         let payload = resp.payload();
-        assert_eq!(payload[3], 0, "expected property_id=0 for unknown object");
+        assert_eq!(&payload[2..], &[99, 1, 0, 0, 0, 0, 0]);
     }
 
     #[test]

@@ -19,7 +19,7 @@
 //! Sources and open points
 //!
 //! The groups 20 to 284 follow KNX Standard `03_07_02` v02.02.01. Groups 275 (four F16, HVAC
-//! setpoints), 285 (IPv6 address) and 288 (brightness and colour with transition) are not in that
+//! setpoints), 285 (IPv6 address), 287 (RGB and temperature transition) and 288 (brightness and colour with transition) are not in that
 //! version; their layout is the one in the ETS 6.3 master data (`knx_master.xml`, project schema
 //! 23, version 313), which KNX publishes and ships in every project export.
 //!
@@ -89,7 +89,7 @@ pub(super) const fn len(main: u16) -> Option<usize> {
         215 | 216 | 218 | 248 | 252 => 5,
         212 | 219 | 221 | 222 | 224 | 229 | 235 | 242 | 245 | 249 | 251 | 274 => 6,
         271 | 272 => 7,
-        19 | 213 | 230 | 243 | 255 | 273 | 275 | 288 => 8,
+        19 | 213 | 230 | 243 | 255 | 273 | 275 | 287 | 288 => 8,
         265 | 268 => 9,
         247 | 257 | 266 => 12,
         269 => 14,

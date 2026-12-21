@@ -39,6 +39,28 @@ pub const KNX_PORT: u16 = 3671;
 pub const TUNNEL_CONNECTION: u8 = 0x04;
 /// Connection type byte for a device-management connection.
 pub const DEVICE_MGMT_CONNECTION: u8 = 0x03;
+
+/// Read-only device properties used by a commissioning interface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceProfile {
+    /// Device descriptor type 0 (PID 83).
+    pub mask: u16,
+    /// Maximum APDU length in octets (PID 56).
+    pub max_apdu: u16,
+}
+
+impl DeviceProfile {
+    /// System B IP device.
+    pub const IP: Self = Self {
+        mask: 0x57b0,
+        max_apdu: 254,
+    };
+    /// System B twisted pair device with extended frame support.
+    pub const TP: Self = Self {
+        mask: 0x07b0,
+        max_apdu: 254,
+    };
+}
 /// KNX layer byte for a link-layer tunnel.
 pub const TUNNEL_LINKLAYER: u8 = 0x02;
 /// Length of a CRI/CRD block (structure length octet value).
