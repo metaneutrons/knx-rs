@@ -117,6 +117,11 @@ fn add_config_properties(obj: &mut InterfaceObject, hw_type: [u8; 6], profile: D
         )
         .into(),
     );
+    add_address_properties(obj);
+    add_hardware_properties(obj, hw_type, profile.mask);
+}
+
+fn add_address_properties(obj: &mut InterfaceObject) {
     obj.add_property(
         DataProperty::read_write(
             PropertyId::SubnetAddr,
@@ -133,6 +138,8 @@ fn add_config_properties(obj: &mut InterfaceObject, hw_type: [u8; 6], profile: D
         )
         .into(),
     );
+}
+fn add_hardware_properties(obj: &mut InterfaceObject, hw_type: [u8; 6], mask: u16) {
     obj.add_property(
         DataProperty::new(
             PropertyId::HardwareType,
@@ -149,7 +156,7 @@ fn add_config_properties(obj: &mut InterfaceObject, hw_type: [u8; 6], profile: D
         DataProperty::read_only(
             PropertyId::DeviceDescriptor,
             PropertyDataType::UnsignedInt,
-            &profile.mask.to_be_bytes(),
+            &mask.to_be_bytes(),
         )
         .into(),
     );

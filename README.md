@@ -77,7 +77,7 @@ are `VariableBytes` like DPT 28.
 ### What is new and not breaking
 
 Every main group of KNX Standard `03_07_02` now has a codec (20 to 25, 30, 31, 200 to 284),
-plus 275, 285 and 288 from the ETS master data. 0.13 answered these with
+plus 275, 285, 287 and 288 from the ETS master data. 0.13 answered these with
 `DptError::UnsupportedDpt`. The new module `dpt::typed` names the fields of several
 multi-field types; see [DPT Coverage](#dpt-coverage).
 
@@ -346,7 +346,7 @@ reserved bits or out-of-range fields. Encoding is strict (a value that does not 
 never clamped or padded); decoding is lenient. Not covered by a typed value: the field-level
 structure of the `Bytes` groups.
 
-Beyond the standard, 275 (four F16), 285 (IPv6 address) and 288 (brightness and colour with
+Beyond the standard, 275 (four F16), 285 (IPv6 address), 287 (RGB and temperature transition) and 288 (brightness and colour with
 transition) are carried as in the ETS 6.3 master data. The sizes of all groups are checked against
 `knx_master.xml` by `knx-rs-core/tests/master_data.rs`; the file is not in the repository, set
 `KNX_MASTER_XML` to a copy to run it (the test skips without it).
