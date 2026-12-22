@@ -51,6 +51,7 @@ const OBJ_GROUP_OBJ_TABLE: u8 = 3;
 /// Object index for the application program object. Index 4 (NOT the OT3
 /// discriminant): ETS and the `.knxprod` `LdCtrl*` ops address it as `ObjIdx="4"`.
 pub(crate) const OBJ_APP_PROGRAM: u8 = 4;
+pub(crate) const OBJ_AP2: u8 = 5;
 
 // ── KNX restart erase codes (KNX 3/5/2) ─────────────────────
 
@@ -135,6 +136,7 @@ pub struct Bau {
     pub(crate) assoc_table_object: TableObject,
     /// Application program table object (Load State Machine for ETS programming).
     pub(crate) app_program_object: TableObject,
+    pub(crate) ap2: Option<TableObject>,
     /// Group object table object (OT9 Load State Machine). For a compiled-in
     /// (logical-only) group-object table this stays `Loaded`; it exists so ETS
     /// sees an OT9 object at index 3, keeping the app program at index 4.
@@ -198,6 +200,31 @@ impl Bau {
     /// `device` is the device object (index 0). Additional interface objects
     /// can be added with `add_object()`.
     pub fn new(device: InterfaceObject, group_object_count: u16, default_go_size: usize) -> Self {
+        Self::build(device, group_object_count, default_go_size, None)
+    }
+
+    /// Create a System B device with independent application programs at
+    /// indices 4 and 5. Both must load before group communication starts.
+    /// Restore only snapshots from the same object layout.
+    pub fn new_dual_program(
+        device: InterfaceObject,
+        group_object_count: u16,
+        default_go_size: usize,
+    ) -> Self {
+        Self::build(
+            device,
+            group_object_count,
+            default_go_size,
+            Some(TableObject::new()),
+        )
+    }
+
+    fn build(
+        device: InterfaceObject,
+        group_object_count: u16,
+        default_go_size: usize,
+        ap2: Option<TableObject>,
+    ) -> Self {
         use crate::application_program::new_application_program_object;
         use crate::group_object_table::new_group_object_table_object;
         use crate::interface_object::ObjectType;
@@ -223,6 +250,7 @@ impl Bau {
             addr_table_object: TableObject::new(),
             assoc_table_object: TableObject::new(),
             app_program_object: TableObject::new(),
+            ap2,
             // Logical-only group-object table: compiled into firmware, never
             // downloaded, so its load-state machine reports Loaded from the start.
             group_object_table_object: TableObject::new_loaded(),
@@ -235,6 +263,9 @@ impl Bau {
             now_ms: 0,
             answering_connection: None,
         };
+        if bau.ap2.is_some() {
+            bau.objects.push(new_application_program_object());
+        }
         bau.install_io_list();
         bau
     }
@@ -381,6 +412,7 @@ impl Bau {
             // Exactly the application-program object; user objects added at
             // higher indices have no shared table.
             OBJ_APP_PROGRAM => Some(&self.app_program_object),
+            OBJ_AP2 => self.ap2.as_ref(),
             _ => None,
         }
     }
@@ -392,6 +424,7 @@ impl Bau {
             OBJ_ASSOC_TABLE => Some(&mut self.assoc_table_object),
             OBJ_GROUP_OBJ_TABLE => Some(&mut self.group_object_table_object),
             OBJ_APP_PROGRAM => Some(&mut self.app_program_object),
+            OBJ_AP2 => self.ap2.as_mut(),
             _ => None,
         }
     }
@@ -943,6 +976,10 @@ impl Bau {
             && self.assoc_table_object.load_state() == LoadState::Loaded
             && self.group_object_table_object.load_state() == LoadState::Loaded
             && self.app_program_object.load_state() == LoadState::Loaded
+            && self
+                .ap2
+                .as_ref()
+                .is_none_or(|app| app.load_state() == LoadState::Loaded)
     }
 
     /// Consume transport layer actions and convert them to outgoing frames.
@@ -1024,7 +1061,7 @@ impl Bau {
 
     /// Serialize the full device state for persistence.
     ///
-    /// Format: `[addr_table_obj:9][assoc_table_obj:9][app_program_obj:9][prog_version:5][mem_len:4LE][memory_area]`
+    /// See [the layout](crate::bau_persistence::save_bau_state) for AP1 and dual-program formats.
     pub fn save(&self) -> Vec<u8> {
         crate::bau_persistence::save_bau_state(self)
     }
@@ -1318,13 +1355,13 @@ impl Bau {
             }
             ERASE_RESET_LINKS => self.reset_link_tables(),
             ERASE_RESET_AP | ERASE_RESET_PARAM => {
-                self.app_program_object = TableObject::new();
+                self.reset_applications();
             }
             // Factory reset: full configuration wipe. FactoryReset(2) also clears
             // the individual address; FactoryResetWithoutIA(7) keeps it.
             ERASE_FACTORY_RESET | ERASE_FACTORY_RESET_WITHOUT_IA => {
                 self.reset_link_tables();
-                self.app_program_object = TableObject::new();
+                self.reset_applications();
                 self.memory_area.clear();
                 if erase_code == ERASE_FACTORY_RESET {
                     device_object::set_individual_address(
@@ -1334,6 +1371,13 @@ impl Bau {
                 }
             }
             _ => {}
+        }
+    }
+
+    const fn reset_applications(&mut self) {
+        self.app_program_object = TableObject::new();
+        if let Some(app) = &mut self.ap2 {
+            *app = TableObject::new();
         }
     }
 
@@ -3198,6 +3242,80 @@ mod tests {
         ];
         a.extend_from_slice(data);
         a
+    }
+
+    #[test]
+    fn dual_program_commissioning_is_explicit_and_persistent() {
+        let dual = || {
+            let mut bau =
+                Bau::new_dual_program(device_object::new_device_object([0; 6], [0; 6]), 1, 1);
+            device_object::set_individual_address(bau.device_mut(), 0x1101);
+            bau
+        };
+        let mut bau = dual();
+        let mut list = Vec::new();
+        assert_eq!(
+            bau.device()
+                .read_property(PropertyId::IoList, 1, 6, &mut list),
+            6
+        );
+        assert_eq!(list, [0, 0, 0, 1, 0, 2, 0, 9, 0, 3, 0, 3]);
+        mark_configured(&mut bau);
+        assert!(!bau.configured());
+        let write = |b: &mut Bau, obj, pid, bytes: &[u8]| {
+            let payload = prop_write_apdu(obj, pid, 1, 1, bytes);
+            b.process_frame(
+                &CemiFrame::parse(&ind_frame(0xffb1, 0x1101, &payload)).unwrap(),
+                0,
+            );
+        };
+        for id in [4, 5] {
+            write(&mut bau, id, 5, &[4]);
+            write(&mut bau, id, 5, &[1]);
+            write(&mut bau, id, 5, &[3, 11, 0, 0, 0, 2, 1, id]);
+            write(&mut bau, id, 13, &[id; 5]);
+            write(&mut bau, id, 5, &[2]);
+        }
+        assert!(bau.configured());
+        let saved = bau.save();
+        let mut restored = dual();
+        restored.restore(&saved).unwrap();
+        assert_eq!(restored.save(), saved);
+        assert!(restored.configured());
+        for id in [4, 5] {
+            let mut version = Vec::new();
+            restored.object(id).unwrap().read_property(
+                PropertyId::ProgramVersion,
+                1,
+                1,
+                &mut version,
+            );
+            assert_eq!(version, [id; 5]);
+            assert_eq!(
+                restored
+                    .table_object(id)
+                    .unwrap()
+                    .data(restored.memory_area()),
+                [id; 2]
+            );
+        }
+        write(&mut restored, 5, 5, &[4]);
+        assert!(!restored.configured());
+        assert_eq!(
+            restored.table_object(4).unwrap().load_state(),
+            LoadState::Loaded
+        );
+        restored.restore(&saved).unwrap();
+        restored.apply_master_reset(ERASE_FACTORY_RESET);
+        assert_eq!(
+            restored.table_object(5).unwrap().load_state(),
+            LoadState::Unloaded
+        );
+        assert!(test_bau().restore(&saved).is_err());
+        assert!(dual().restore(&test_bau().save()).is_err());
+        for len in 0..saved.len() {
+            assert!(dual().restore(&saved[..len]).is_err());
+        }
     }
 
     #[test]
