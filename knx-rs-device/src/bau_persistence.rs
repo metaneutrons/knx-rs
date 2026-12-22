@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use crate::bau::{Bau, OBJ_APP_PROGRAM};
+use crate::bau::{Bau, OBJ_AP2, OBJ_APP_PROGRAM};
 use crate::property::PropertyId;
 use crate::table_object::TableObject;
 
@@ -18,6 +18,18 @@ const TABLE_OBJECT_COUNT: usize = 3;
 /// Minimum header size: 3 table objects + program version + memory length.
 const HEADER_SIZE: usize =
     TableObject::SAVE_SIZE * TABLE_OBJECT_COUNT + PROGRAM_VERSION_SIZE + MEMORY_LENGTH_SIZE;
+
+// The first legacy byte is a load state (0..=5), never this tag.
+const DUAL: &[u8] = b"AP2\x01";
+
+fn save_version(bau: &Bau, index: u8, buf: &mut Vec<u8>) {
+    let mut ver = Vec::new();
+    if let Some(obj) = bau.object(index) {
+        obj.read_property(PropertyId::ProgramVersion, 1, 1, &mut ver);
+    }
+    ver.resize(PROGRAM_VERSION_SIZE, 0);
+    buf.extend_from_slice(&ver);
+}
 
 /// Error type for BAU state restoration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,21 +57,22 @@ impl core::error::Error for PersistenceError {}
 /// Serialize the full BAU device state for persistence.
 ///
 /// Format: `[addr_table_obj][assoc_table_obj][app_program_obj][prog_version:5][mem_len:4LE][memory_area]`
+/// Dual-program devices prefix this layout with `AP2\\x01`, the AP2
+/// table record and its independent five-byte version.
 pub fn save_bau_state(bau: &Bau) -> Vec<u8> {
     let memory = bau.memory_area();
     let mut buf = Vec::with_capacity(HEADER_SIZE + memory.len());
 
+    if let Some(ap2) = &bau.ap2 {
+        buf.extend_from_slice(DUAL);
+        ap2.save(&mut buf);
+        save_version(bau, OBJ_AP2, &mut buf);
+    }
     bau.addr_table_object.save(&mut buf);
     bau.assoc_table_object.save(&mut buf);
     bau.app_program_object.save(&mut buf);
 
-    // Program version (5 bytes) from the application program object
-    let mut ver = Vec::new();
-    if let Some(obj) = bau.object(OBJ_APP_PROGRAM) {
-        obj.read_property(PropertyId::ProgramVersion, 1, 1, &mut ver);
-    }
-    ver.resize(PROGRAM_VERSION_SIZE, 0);
-    buf.extend_from_slice(&ver);
+    save_version(bau, OBJ_APP_PROGRAM, &mut buf);
 
     let mem_len = u32::try_from(memory.len()).unwrap_or(u32::MAX);
     buf.extend_from_slice(&mem_len.to_le_bytes());
@@ -80,6 +93,24 @@ pub fn restore_bau_state(bau: &mut Bau, data: &[u8]) -> Result<(), PersistenceEr
     if data.len() < HEADER_SIZE {
         return Err(PersistenceError::TruncatedData);
     }
+
+    let (secondary, data) = match (bau.ap2.is_some(), data.strip_prefix(DUAL)) {
+        (false, None) => (None, data),
+        (true, Some(body)) => {
+            let (record, rest) = body
+                .split_at_checked(TableObject::SAVE_SIZE + PROGRAM_VERSION_SIZE)
+                .ok_or(PersistenceError::TruncatedData)?;
+            if rest.len() < HEADER_SIZE {
+                return Err(PersistenceError::TruncatedData);
+            }
+            let mut table = TableObject::new();
+            if table.restore(record) == 0 || table.load_state() as u8 != record[0] {
+                return Err(PersistenceError::InvalidTableObject);
+            }
+            (Some((table, &record[TableObject::SAVE_SIZE..])), rest)
+        }
+        _ => return Err(PersistenceError::InvalidTableObject),
+    };
 
     let mut offset = 0;
 
@@ -126,10 +157,22 @@ pub fn restore_bau_state(bau: &mut Bau, data: &[u8]) -> Result<(), PersistenceEr
     ]) as usize;
     offset += MEMORY_LENGTH_SIZE;
 
-    if data.len() < offset + mem_len {
+    if mem_len > data.len() - offset || mem_len > crate::table_object::MAX_MEMORY_SIZE {
         return Err(PersistenceError::MemoryTooLarge);
     }
 
+    if let Some((table, version)) = secondary {
+        if table.data_offset() as usize > mem_len
+            || table.data_size() as usize > mem_len - table.data_offset() as usize
+        {
+            return Err(PersistenceError::InvalidTableObject);
+        }
+        let obj = bau
+            .object_mut(OBJ_AP2)
+            .ok_or(PersistenceError::InvalidTableObject)?;
+        obj.write_property(PropertyId::ProgramVersion, 1, 1, version);
+        bau.ap2 = Some(table);
+    }
     bau.set_memory_area(data[offset..offset + mem_len].to_vec());
 
     // Reload tables from memory if they were in Loaded state
