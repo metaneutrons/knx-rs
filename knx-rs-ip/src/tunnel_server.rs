@@ -7,10 +7,9 @@
 //! KNXnet/IP tunneling protocol. Supports simultaneous routing
 //! (multicast) and tunneling (unicast) on the same port.
 
-use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-
+use crate::error::KnxIpError;
+use crate::router::{KNX_MULTICAST_ADDR, KNX_PORT};
+use crate::tunnel::{MAX_RETRIES, RECV_BUF_SIZE, REQUEST_TIMEOUT};
 use knx_rs_core::address::IndividualAddress;
 use knx_rs_core::cemi::CemiFrame;
 use knx_rs_core::knxip::DeviceProfile;
@@ -23,12 +22,11 @@ use knx_rs_core::knxip::{
     E_NO_MORE_CONNECTIONS, HostProtocol, Hpai, KnxIpFrame, ServiceType, TUNNEL_IA_BASE, tunnel_crd,
 };
 use knx_rs_core::message::MessageCode;
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
-
-use crate::error::KnxIpError;
-use crate::router::{KNX_MULTICAST_ADDR, KNX_PORT};
-use crate::tunnel::{MAX_RETRIES, RECV_BUF_SIZE, REQUEST_TIMEOUT};
 
 /// Maximum simultaneous tunnel connections.
 const MAX_TUNNELS: usize = 4;
@@ -769,6 +767,8 @@ async fn handle_packet(data: &[u8], src: SocketAddr, socket: &UdpSocket, state: 
             }
         }
         ServiceType::ConnectRequest => {
+            let server_individual_address = state.description.borrow().clone()
+                .map(|d| d.individual_address);
             handle_connect(
                 socket,
                 src,
@@ -776,6 +776,7 @@ async fn handle_packet(data: &[u8], src: SocketAddr, socket: &UdpSocket, state: 
                 &mut state.tunnels,
                 &mut state.next_channel_id,
                 state.profile.is_some(),
+                server_individual_address,
             )
             .await;
         }
@@ -963,6 +964,7 @@ async fn handle_connect(
     tunnels: &mut Vec<TunnelClient>,
     next_channel_id: &mut u8,
     commissioning: bool,
+    server_individual_address: Option<IndividualAddress>,
 ) {
     if frame.body.len() < 18 {
         return;
@@ -998,7 +1000,7 @@ async fn handle_connect(
     } else {
         Hpai::nat_udp(socket.local_addr().map_or(KNX_PORT, |a| a.port()))
     };
-    let management = local && frame.body[cri_offset..] == [2, DEVICE_MGMT_CONNECTION];
+    let management = frame.body[cri_offset..] == [2, DEVICE_MGMT_CONNECTION];
     if !management && conn_type != knx_rs_core::knxip::TUNNEL_CONNECTION {
         if let Some(resp) = build_connect_response(0, E_CONNECTION_TYPE, 0, endpoint) {
             let _ = socket.send_to(&resp, ctrl_addr).await;
@@ -1053,10 +1055,19 @@ async fn handle_connect(
 
     tracing::info!(channel_id, %ctrl_addr, "tunnel client connected");
 
+    if management {
+        if let Some(resp) = build_management_connect_response(channel_id, E_NO_ERROR, endpoint) {
+            let _ = socket.send_to(&resp, ctrl_addr).await;
+        }
+        return;
+    }
+
     let assigned_ia = if management {
         0
     } else {
-        TUNNEL_IA_BASE | u16::from(channel_id)
+        server_individual_address
+            .map( |a| {a.raw()})
+            .unwrap_or(TUNNEL_IA_BASE | u16::from(channel_id))
     };
     if let Some(resp) = build_connect_response(channel_id, E_NO_ERROR, assigned_ia, endpoint) {
         let _ = socket.send_to(&resp, ctrl_addr).await;
@@ -1121,6 +1132,26 @@ fn build_connect_response(
             body.extend_from_slice(&tunnel_crd(individual_addr));
         }
     }
+
+    let frame = KnxIpFrame {
+        service_type: ServiceType::ConnectResponse,
+        body,
+    };
+    serialize_frame(&frame)
+}
+
+fn build_management_connect_response(
+    channel_id: u8,
+    status: u8,
+    hpai: Hpai,
+) -> Option<Vec<u8>> {
+    let mut body = Vec::with_capacity(10);
+    body.push(channel_id);
+    body.push(status);
+    body.extend_from_slice(&hpai.to_bytes());
+    // CRD Device Management Connection
+    body.push(0x02); // Structure Length: 2 bytes
+    body.push(DEVICE_MGMT_CONNECTION);
 
     let frame = KnxIpFrame {
         service_type: ServiceType::ConnectResponse,
