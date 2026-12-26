@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.16.0](https://github.com/metaneutrons/knx-rs/compare/v0.15.0...v0.16.0) (2026-12-26)
+
+
+### Features
+
+* **device:** support opt-in System B dual application programs ([#145](https://github.com/metaneutrons/knx-rs/issues/145)) ([9bcefa8](https://github.com/metaneutrons/knx-rs/commit/9bcefa84a87c31bf5342dc67a7af9f28f8ee0c3d))
+
+
+### Bug Fixes
+
+* support System B commissioning and opt-in loopback management ([#143](https://github.com/metaneutrons/knx-rs/issues/143)) ([987f61b](https://github.com/metaneutrons/knx-rs/commit/987f61b044ac09e877fe6f2d79e9cbff37c5022c))
+
 ## [0.15.0](https://github.com/metaneutrons/knx-rs/compare/v0.14.1...v0.15.0) (2026-12-20)
 
 
