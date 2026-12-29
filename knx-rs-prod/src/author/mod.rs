@@ -359,7 +359,7 @@ impl Baggage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BaggageRef(usize);
 
-/// Encode one id component the way ETS `Knx.Ets.XmlSigning.Ids.Id.Encode` does:
+/// Encode one id component as in the ids that ETS writes:
 /// keep `[A-Za-z0-9]` verbatim; render every other character as its UTF-8 bytes,
 /// each `".{:02X}"`. (Callers normalise `\` → `/` in paths first, so a path
 /// separator becomes `.2F`.)
