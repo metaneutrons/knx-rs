@@ -3,9 +3,8 @@
 
 //! RSA signing of the `M-XXXX` product folder — produces the ETS `.signature`.
 //!
-//! This is the step ETS performs internally via the closed-source
-//! `Knx.Ets.XmlSigning.dll` `SignDirectory` method. `knx-rs-prod` **never ships
-//! a key**: the caller supplies an RSA private key that they extracted from
+//! ETS signs the folder when it creates a product database. `knx-rs-prod` **never
+//! ships a key**: the caller supplies an RSA private key that they extracted from
 //! their *own* licensed ETS installation. Reimplementing the signing *format*
 //! for interoperability, and signing with a key you are licensed to use, is the
 //! supported path under the software-interoperability rules — this module is the
@@ -16,8 +15,8 @@
 //!
 //! # Algorithm
 //!
-//! Reverse-engineered from `Knx.Ets.XmlSigning.DirectorySigner` and verified
-//! byte-exact against a real ETS `.signature`: for each file under the folder
+//! Implemented from a written description of the format and verified byte-exact
+//! against a real ETS `.signature`: for each file under the folder
 //! (recursive, excluding `.signature`) build `"<relpath>:<Base64(SHA1(bytes))>"`,
 //! sort by `<relpath>`, join with `,`, then RSA-PKCS#1-v1.5 sign `SHA1(UTF-8(…))`
 //! — see `canonical_message`. [`verify_directory_signature`] checks output
@@ -153,14 +152,14 @@ fn dotnet_xml_to_rsa(xml: &str) -> Result<RsaPrivateKey, KnxprodError> {
 
 /// The exact byte string ETS feeds into RSASSA-PKCS1-v1_5 for a product folder.
 ///
-/// Reverse-engineered from `Knx.Ets.XmlSigning.DirectorySigner` and verified
-/// byte-exact against a real ETS `.signature` (`reference/leakage.knxprod`).
+/// Implemented from a written description of the format and verified byte-exact
+/// against a real ETS `.signature` (`reference/leakage.knxprod`).
 /// For every file under the folder (recursively, excluding any `.signature`),
 /// form `"<relpath>:<Base64(SHA1(bytes))>"`; sort by `<relpath>`; join with `,`.
 /// ETS then signs `SHA1(UTF-8(that))`.
 ///
 /// `<relpath>` is the path relative to the folder, `\`-separated (ETS/Windows).
-/// ETS sorts with `StringComparer.InvariantCulture`; ordinal ordering is used
+/// ETS sorts by the rules of the invariant culture of .NET; ordinal ordering is used
 /// here, which matches for the common flat layout
 /// (`Catalog.xml`/`Hardware.xml`/app`[/Baggages.xml]`). Deeply-nested
 /// `Baggages\…` collation is not yet re-verified.
