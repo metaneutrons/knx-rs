@@ -998,7 +998,7 @@ async fn handle_connect(
     } else {
         Hpai::nat_udp(socket.local_addr().map_or(KNX_PORT, |a| a.port()))
     };
-    let management = local && frame.body[cri_offset..] == [2, DEVICE_MGMT_CONNECTION];
+    let management = frame.body[cri_offset..] == [2, DEVICE_MGMT_CONNECTION];
     if !management && conn_type != knx_rs_core::knxip::TUNNEL_CONNECTION {
         if let Some(resp) = build_connect_response(0, E_CONNECTION_TYPE, 0, endpoint) {
             let _ = socket.send_to(&resp, ctrl_addr).await;
