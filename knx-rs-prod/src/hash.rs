@@ -102,11 +102,10 @@ struct ElementInfo {
 
 fn write_attr(buf: &mut Vec<u8>, info: &AttrInfo, raw: Option<&str>) -> Result<(), KnxprodError> {
     write_string(buf, info.short);
-    // C# uses string.IsNullOrEmpty: empty strings are treated as missing.
+    // Empty strings are treated as missing.
     let raw = raw.filter(|s| !s.is_empty());
     let effective = raw.or(info.default);
-    // Fail loud on a present-but-unparseable numeric value, matching the C#
-    // reference (which throws); silently coercing to 0 would emit a confident
+    // Fail loud on a present-but-unparseable numeric value, as ETS does; silently coercing to 0 would emit a confident
     // but wrong registration hash. An absent attribute uses NULL_SENTINEL.
     let invalid =
         |v: &str| KnxprodError::InvalidStructure(format!("unparseable {}: {v}", info.short));
@@ -219,7 +218,7 @@ const fn b64(tag: u8) -> ElementInfo {
 }
 
 // ---------------------------------------------------------------------------
-// Element registry — order matches C# Dictionary iteration order.
+// Registration relevant elements.
 // Attributes within each element sorted by xml_name (case-insensitive).
 // ---------------------------------------------------------------------------
 
@@ -577,10 +576,10 @@ fn build_registry() -> HashMap<&'static str, (usize, &'static ElementInfo)> {
 }
 
 // ---------------------------------------------------------------------------
-// XML traversal — forward-only reader mirroring C# ChildElementHashGenerator
+// XML traversal — forward-only reader
 // ---------------------------------------------------------------------------
 
-/// Result of processing one XML element (mirrors C# `ChildElementHashGenerator`).
+/// Result of processing one XML element.
 struct GenResult {
     bytes: Vec<u8>,
     order_key: Option<String>,
@@ -592,8 +591,6 @@ struct GenResult {
 /// The reader must be positioned on a `Start` or `Empty` event.
 /// On return, the reader is positioned just past this element's end tag
 /// (or on the same event for empty elements).
-///
-/// Mirrors the C# `ChildElementHashGenerator.Generate()` + `GetHashBytesOfCurrentNode()`.
 fn process_element(
     reader: &mut Reader<&[u8]>,
     name: &str,
@@ -610,8 +607,7 @@ fn process_element(
         let (attr_bytes, sort_val, is_ordered) = serialize_registry_attrs(info, start)?;
         stream.extend_from_slice(&attr_bytes);
         order_is_relevant = is_ordered;
-        // C# ParameterRefRefElementInfo.OrderIsRelevant returns false when
-        // parent is LParameters or RParameters.
+        // The document order does not count below LParameters and RParameters.
         if order_is_relevant
             && name == "ParameterRefRef"
             && (parent_name == "LParameters" || parent_name == "RParameters")
@@ -643,7 +639,7 @@ fn process_element(
         read_children(reader, registry, &mut stream, name)?;
     }
 
-    // If no explicit sort key, use MD5 of bytes (matching C# OrderKey property).
+    // If no explicit sort key, use MD5 of bytes.
     if order_key.is_none() && !stream.is_empty() {
         let mut h = Md5::new();
         h.update(&stream);
@@ -768,7 +764,7 @@ fn write_collected_text(
         match kind {
             ElementKind::InnerTextBase64(_) => {
                 // The Data/Mask program image is security-relevant: a corrupt
-                // base64 body must fail loudly (the C# reference throws), not
+                // base64 body must fail loudly, as in ETS, not
                 // contribute nothing to the hash.
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(trimmed)
@@ -788,18 +784,16 @@ fn write_collected_text(
 
 /// Read children of the current element until `EndElement`.
 ///
-/// Mirrors the inner loop of C# `Generate()`:
-/// - Registry children (case 15): serialized directly into `stream`
-/// - Non-registry children (case 19): processed recursively, collected in
-///   a `SortedDictionary`, appended after all children are read
+/// Each child is processed recursively. The results are collected, sorted and
+/// appended to `stream` after all children are read.
 fn read_children(
     reader: &mut Reader<&[u8]>,
     registry: &HashMap<&str, (usize, &'static ElementInfo)>,
     stream: &mut Vec<u8>,
     parent_name: &str,
 ) -> Result<(), KnxprodError> {
-    // ALL children go through the sorted collection — matching C# behavior
-    // where every child element gets its own ChildElementHashGenerator.
+    // ALL children go through the sorted collection, listed elements as well as
+    // mere containers.
     let mut sorted: Vec<(SortKey, Vec<u8>)> = Vec::new();
     let mut order_counter: i32 = 0;
     // Track nesting depth so we only stop at our own EndElement, not at
@@ -868,7 +862,7 @@ fn serialize_registry_attrs(
     }
 }
 
-/// Sort key for the `SortedDictionary`.
+/// Sort key for the children of an element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SortKey {
     Ordered(i32),
