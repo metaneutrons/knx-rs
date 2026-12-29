@@ -9,12 +9,12 @@ of all XML elements in the ApplicationProgram tree. The hash determines the fing
 ## Algorithm
 
 1. Navigate to `<ApplicationPrograms>` in the XML
-2. Create a recursive `ChildElementHashGenerator` for its children
+2. Visit its children recursively
 3. For each child element:
-   a. Look up the element name in `RegistrationRelevantApplicationProgramElements`
-   b. If found (registry element): serialize its attributes in **alphabetical order by XML attribute name**
-   c. If not found (non-registry container): recursively process its children
-4. All children at each level go into a **sorted collection** (SortedDictionary)
+   a. Look up the element name in the list of registration relevant elements below
+   b. If listed: serialize its attributes in **alphabetical order by XML attribute name**
+   c. If not listed (a mere container): visit its children
+4. The children of each level are **sorted**
 5. Sort key: explicit sort attribute value (e.g. Id), or `Base64(MD5(bytes))` for elements without sort key
 6. Concatenate sorted children bytes → parent's byte stream
 7. MD5 hash the entire byte stream → 16 bytes
@@ -23,14 +23,12 @@ of all XML elements in the ApplicationProgram tree. The hash determines the fing
 ### Attribute ordering
 
 Attributes within each registry element are sorted **alphabetically by their XML attribute name**
-(not by short name, not by constructor order). This is because the C# `ElementInfo` constructor
-calls `attributes.OrderBy(attr => attr.Name)` before storing them.
+(not by short name).
 
 ### Element ordering
 
 - Elements marked `(ordered)` preserve their XML document order (use an integer counter as sort key)
 - All other elements are sorted by their sort attribute value, or by `Base64(MD5(bytes))` if no sort attribute
-- The sort uses .NET `SortedDictionary<object, byte[]>` with `Comparer<object>.Default`
 
 ### Sort order (.NET string.CompareTo / InvariantCulture)
 
@@ -54,7 +52,7 @@ Each attribute is serialized as a pair: **short name + typed value**, in alphabe
 
 ### BinaryWriter encoding rules
 
-| C# method | Encoding |
+| Value | Encoding |
 |-----------|----------|
 | `Write(string)` | varint length prefix (7-bit encoded) + UTF-8 bytes |
 | `Write(byte)` | 1 byte |
@@ -96,19 +94,18 @@ These elements serialize their text content rather than attributes:
 - **InnerTextBase64** (Data `D`, Mask `M`): tag byte + base64-decoded raw bytes
 - **InnerTextUInt32** (Offset `O`): despite the name, writes as `BinaryWriter.Write(string)` (not as uint32)
 
-### InnerText overshoot (C# bug, faithfully replicated)
+### Empty text elements
 
-When an InnerText element is **empty** (e.g. `<Script />`), the C# `GetHashBytesOfCurrentNode`
-reads forward through the XML stream looking for any Text node — crossing element boundaries.
-This "overshoot" can read text from a completely different element deep in the tree.
+An **empty** text element (e.g. `<Script />`) takes the next text that follows in the document,
+even if it belongs to a completely different element deep in the tree.
 
-The overshoot causes **cascading stops**: each parent generator stops at the first EndElement
-it encounters (which belongs to the overshooting element's context), causing elements to
-"fall through" to higher levels of the tree.
+The elements in between are thereby consumed. Each enclosing level then ends at the first end tag
+that follows, so later elements count towards a higher level of the tree. An implementation has to
+do the same to get the same hash.
 
 ### Text content handling
 
-- **Line endings**: `\r\n` → `\n` and lone `\r` → `\n` (matching C# XmlReader normalization)
+- **Line endings**: `\r\n` → `\n` and lone `\r` → `\n`
 - **XML entities**: `&lt;` → `<`, `&gt;` → `>`, `&amp;` → `&`, `&apos;` → `'`, `&quot;` → `"`
 - **CDATA sections**: `<![CDATA[...]]>` content is treated as text (no entity decoding needed)
 - **`IsNullOrEmpty` handling**: empty XML attribute values (`""`) are treated as missing (use default or null sentinel)
@@ -118,8 +115,7 @@ it encounters (which belongs to the overshooting element's context), causing ele
 
 `ParameterRefRef` is normally ordered (preserves document order). However, when the parent
 element is `LParameters` or `RParameters`, ordering is disabled and elements are sorted by
-`Base64(MD5(bytes))` instead. This matches the C# `ParameterRefRefElementInfo.OrderIsRelevant`
-method which returns `false` for these specific parents.
+`Base64(MD5(bytes))` instead.
 
 ### ParameterCalculation and ParameterValidation elements
 
@@ -141,25 +137,25 @@ Both `choose`/`Choose` and `when`/`When` are registered (lowercase variants appe
 
 `LoadProcedure` is NOT ordered — its children are sorted by MD5-Base64 key, not document order.
 
-## Typed Attribute Serializers
+## Types of attributes
 
 | Type | Short name written as | Value written as |
 |------|----------------------|-----------------|
-| `StringAttributeInfo(name, short)` | `Write(short)` | `Write(value)` or `Write("$<null>$")` |
-| `UInt16AttributeInfo(name, short)` | `Write(short)` | `Write((ushort)parsed)` |
-| `UInt32AttributeInfo(name, short)` | `Write(short)` | `Write((uint)parsed)` |
-| `ByteAttributeInfo(name, short)` | `Write(short)` | `Write((byte)parsed)` |
-| `BoolAttributeInfo(name, short)` | `Write(short)` | `Write(parsed == "1" or "true")` |
-| `Int32AttributeInfo(name, short)` | `Write(short)` | `Write((int)parsed)` |
-| `Int64AttributeInfo(name, short)` | `Write(short)` | `Write((long)parsed)` |
-| `DoubleAttributeInfo(name, short)` | `Write(short)` | `Write((double)parsed)` |
-| `ApplProgIdAttributeInfo(name, short)` | `Write(short)` | `Write(normalized_id)` or `Write("$<null>$")` |
-| `InnerTextBase64ElementInfo(char)` | (char as tag) | Base64-decoded bytes written directly |
-| `InnerTextStringElementInfo(char)` | (char as tag) | `Write(innerText)` |
+| `String` | `Write(short)` | `Write(value)` or `Write("$<null>$")` |
+| `UInt16` | `Write(short)` | `Write((ushort)parsed)` |
+| `UInt32` | `Write(short)` | `Write((uint)parsed)` |
+| `Byte` | `Write(short)` | `Write((byte)parsed)` |
+| `Bool` | `Write(short)` | `Write(parsed == "1" or "true")` |
+| `Int32` | `Write(short)` | `Write((int)parsed)` |
+| `Int64` | `Write(short)` | `Write((long)parsed)` |
+| `Double` | `Write(short)` | `Write((double)parsed)` |
+| `ApplProgId` | `Write(short)` | `Write(normalized_id)` or `Write("$<null>$")` |
+| `InnerTextBase64` | (char as tag) | Base64-decoded bytes written directly |
+| `InnerTextString` | (char as tag) | `Write(innerText)` |
 
 ## Registration Relevant Elements (ApplicationProgram)
 
-All 89 registration-relevant element types from the ETS registry (plus lowercase
+All 89 registration-relevant element types (plus lowercase
 `choose`/`when` variants).
 
 ```plain
@@ -344,7 +340,7 @@ These ApplicationProgram attributes are NOT included in the hash:
 
 ## Verified Golden Vectors
 
-28 files across 5 manufacturers/projects, all verified byte-exact against the C# reference tool.
+28 files across 5 manufacturers/projects, all verified byte-exact against the reference output.
 
 | Manufacturer | File | Bytes | Notable features |
 |---|---|---|---|
@@ -420,7 +416,7 @@ These ApplicationProgram attributes are NOT included in the hash:
 6. The hash covers the ENTIRE ApplicationProgram tree recursively
 7. `IsNullOrEmpty` semantics: empty string `""` treated as missing
 8. Sort order matches .NET InvariantCulture: `/` < `+` < `=` < digits < letters (not ASCII order)
-9. Empty InnerText elements cause an overshoot scan that crosses element boundaries (C# bug)
+9. Empty text elements take the next text in the document, across element boundaries
 10. `ParameterRefRef` ordering is parent-conditional (unordered in LParameters/RParameters)
 11. Line endings normalized: `\r\n` → `\n`
 12. XML entities decoded in text content; CDATA sections preserved as-is
